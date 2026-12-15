@@ -1,0 +1,6 @@
+# Core: the Flight SQL client the failing process uses.
+pyarrow>=14.0.0
+
+# Optional alternative client. flight_probe.py uses pyarrow.flight by default, but
+# having ADBC available lets you cross-check with a second implementation.
+# adbc-driver-flightsql>=0.11.0

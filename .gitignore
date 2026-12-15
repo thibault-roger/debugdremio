@@ -1,0 +1,11 @@
+# Local credentials — never commit
+config.env
+
+# Diagnostic output (logs, pcaps, summaries)
+out/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
