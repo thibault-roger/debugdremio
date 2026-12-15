@@ -209,6 +209,7 @@ def run(cfg: Config, keepalive: bool, log) -> dict:
         results.append(r)
 
     failures = [r for r in results if r["outcome"] == "fail"]
+    oks = [r for r in results if r["outcome"] == "ok"]
     launched = [r for r in results if r["query_launched"]]
     # Failures split by whether Dremio actually got the query:
     fail_mid_query = [r for r in failures if r["query_launched"]]
@@ -223,8 +224,16 @@ def run(cfg: Config, keepalive: bool, log) -> dict:
         "fail_mid_query": len(fail_mid_query),      # launched on Dremio, then dropped
         "fail_pre_submit": len(fail_pre_submit),    # died at connect/auth, never reached Dremio
         "fail_phases": sorted({r["phase"] for r in failures}),
+        "max_ok_duration_s": max((r["duration_s"] for r in oks), default=None),
         "results": results,
     }
+    # Guard against the "it completed too fast to reproduce anything" trap.
+    if oks and summary["max_ok_duration_s"] is not None and summary["max_ok_duration_s"] < 30:
+        log.warning("all successful queries finished in <30s (max %.1fs) — too fast to "
+                    "exercise a long idle window. Your real failures are on long queries, "
+                    "so set DREMIO_SQL to a query that computes for as long as those "
+                    "(you mentioned 500s+) to reproduce the mid-stream drop.",
+                    summary["max_ok_duration_s"])
     log.info("SUMMARY: %d/%d failed (%.0f%%), modes=%s", len(failures), cfg.iterations,
              100 * summary["failure_rate"], summary["failure_modes"])
     log.info("  query launched on Dremio in %d/%d attempts; of the %d failures: "
