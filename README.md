@@ -57,6 +57,33 @@ Results land in `out/<UTC-timestamp>/`:
 - `idle_probe.json`, `path_discovery.json`, `flight_probe_*.json`
 - `dremio.pcap` — if packet capture was possible
 
+## Expected failure signature
+
+If this is the middlebox idle-timeout drop we suspect, the run should look like this.
+Match your output against it before diving into the detail logs:
+
+- **Flight probe** — `query_launched = yes` on most attempts (Dremio accepted and started
+  executing), then a subset fail **mid-query**: `phase = streaming`, failing after the
+  `do_get` mark with a large `do_get_s → first_batch_s` gap, error mode
+  `FlightUnavailableError` / `FlightTimedOutError` / `FlightInternalError` with a gRPC
+  status like `UNAVAILABLE` or a stream-closed/`RST_STREAM` detail. The failure rate is
+  **non-zero but not 100%** (it only bites when the compute window exceeds the threshold)
+  — that is the "random" you observed. Failures with `query_launched = no` are *not* this
+  bug (they are connect/auth problems).
+- **Socket monitor** — the connection leaves `ESTABLISHED` / disappears from the kernel
+  table at roughly the same offset the query fails, well before any result arrives.
+- **Idle bisection** — connection **dies after ~N s idle with keepalive OFF** (typically
+  ~300–350 s) but **survives to the max tested idle with keepalive ON**. This is the
+  decisive, Dremio-independent confirmation.
+- **Capture** (if available) — a `FIN`/`RST` on the flow whose IP TTL differs from the
+  connection's `SYN`, i.e. injected by a middlebox rather than sent by Dremio.
+- **Correlation** — the idle-death threshold from the bisection ≈ the elapsed time at
+  which long queries fail in the flight probe.
+
+If instead the idle bisection shows **no death up to the max idle**, or failures happen
+with `query_launched = no`, or the connection dies **even with keepalives ON**, the cause
+is something other than a simple idle-timeout middlebox — see *Reading the result* below.
+
 ## Reading the result
 
 The headline is in the idle bisection verdict:
