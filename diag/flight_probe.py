@@ -41,15 +41,41 @@ def _enable_grpc_tracing() -> None:
     os.environ.setdefault("GRPC_TRACE", "http,tcp,call_error")
 
 
-def _keepalive_options() -> list[tuple[str, int]]:
-    """Aggressive gRPC keepalive so the path sees traffic during the idle compute."""
-    return [
-        ("grpc.keepalive_time_ms", 30000),
-        ("grpc.keepalive_timeout_ms", 10000),
-        ("grpc.keepalive_permit_without_calls", 1),
-        ("grpc.http2.max_pings_without_data", 0),
-        ("grpc.http2.min_time_between_pings_ms", 15000),
+def _keepalive_options(log=None) -> list[tuple[str, int]]:
+    """
+    gRPC keepalive tuned to survive Dremio's HTTP/2 ping-flood protection.
+
+    The server sends GOAWAY("too_many_pings") / ENHANCE_YOUR_CALM and closes the
+    socket if the client pings too often or pings while no RPC is active. So the
+    SAFE defaults here:
+      - permit_without_calls = 0  -> only ping during an active call (e.g. the
+        do_get stream while Dremio computes — exactly when we need it), never on an
+        idle channel. This is the single most important setting.
+      - keepalive_time_ms = 30000 -> ping every 30s, not sub-second.
+      - we DO NOT override max_pings_without_data / min_time_between_pings unless you
+        explicitly ask; their defaults are what keep Dremio from GOAWAY-ing you.
+
+    Every value is overridable by env var so you can match whatever your real client
+    uses, or push the interval below a short idle timeout if you must.
+    """
+    def i(name: str, default: int) -> int:
+        return int(os.environ.get(name, default))
+
+    opts = [
+        ("grpc.keepalive_time_ms", i("GRPC_KEEPALIVE_TIME_MS", 30000)),
+        ("grpc.keepalive_timeout_ms", i("GRPC_KEEPALIVE_TIMEOUT_MS", 10000)),
+        ("grpc.keepalive_permit_without_calls", i("GRPC_KEEPALIVE_PERMIT_WITHOUT_CALLS", 0)),
     ]
+    # Only touch the ping-flood guards if explicitly requested — overriding these is
+    # what triggered the "Socket closed" GOAWAY with the old aggressive defaults.
+    if "GRPC_MAX_PINGS_WITHOUT_DATA" in os.environ:
+        opts.append(("grpc.http2.max_pings_without_data", i("GRPC_MAX_PINGS_WITHOUT_DATA", 2)))
+    if "GRPC_MIN_TIME_BETWEEN_PINGS_MS" in os.environ:
+        opts.append(("grpc.http2.min_time_between_pings_ms",
+                     i("GRPC_MIN_TIME_BETWEEN_PINGS_MS", 15000)))
+    if log:
+        log.info("gRPC keepalive options: %s", opts)
+    return opts
 
 
 def _resolve_ip(cfg: Config) -> str:
@@ -89,7 +115,7 @@ def one_query(cfg: Config, sql: str, keepalive: bool, dest_ip: str, log) -> dict
     mon = SocketMonitor(dest_ip, cfg.port, log).start()
     client = None
     try:
-        opts = {"generic_options": _keepalive_options()} if keepalive else {}
+        opts = {"generic_options": _keepalive_options(log)} if keepalive else {}
         if cfg.tls and cfg.tls_insecure:
             opts["disable_server_verification"] = True
         mark("connect: FlightClient")
@@ -205,6 +231,23 @@ def run(cfg: Config, keepalive: bool, log) -> dict:
              "%d were MID-QUERY (launched then dropped), %d failed before submission "
              "(phases=%s)", len(launched), cfg.iterations, len(failures),
              len(fail_mid_query), len(fail_pre_submit), summary["fail_phases"])
+
+    # Detect the self-inflicted keepalive ping-flood: failures before submission whose
+    # detail mentions a socket close / GOAWAY. That's the server rejecting our pings,
+    # not a finding about the network.
+    if keepalive:
+        goaway = [r for r in fail_pre_submit
+                  if r.get("detail") and any(s in r["detail"].lower() for s in
+                     ("socket closed", "too_many_pings", "enhance_your_calm", "goaway"))]
+        if goaway:
+            summary["keepalive_rejected_by_server"] = len(goaway)
+            log.warning("  ⚠️ %d keepalive attempts were killed by the server before the "
+                        "query ran ('Socket closed'/GOAWAY) — your keepalive pings are too "
+                        "aggressive for Dremio. Relax them: set "
+                        "GRPC_KEEPALIVE_PERMIT_WITHOUT_CALLS=0 and a larger "
+                        "GRPC_KEEPALIVE_TIME_MS, and do NOT set GRPC_MAX_PINGS_WITHOUT_DATA. "
+                        "This is a client-config issue, not evidence about the network.",
+                        len(goaway))
     return summary
 
 
