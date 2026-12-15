@@ -78,9 +78,13 @@ def one_query(cfg: Config, sql: str, keepalive: bool, dest_ip: str, log) -> dict
         marks[name] = time.monotonic() - t0
         log.info("  t+%7.3fs  %s", marks[name], name)
 
+    # phase tracks how far the lifecycle got, so we can state plainly whether the
+    # query was actually launched on Dremio (vs. failing before submission).
+    #   created -> authed -> submitted -> streaming -> receiving -> complete
     row = {"keepalive": keepalive, "outcome": "fail", "duration_s": None,
            "rows": None, "batches": 0, "failure_mode": None, "detail": None,
-           "first_batch_s": None, "do_get_s": None}
+           "first_batch_s": None, "do_get_s": None,
+           "phase": "connecting", "query_launched": False}
 
     mon = SocketMonitor(dest_ip, cfg.port, log).start()
     client = None
@@ -90,19 +94,27 @@ def one_query(cfg: Config, sql: str, keepalive: bool, dest_ip: str, log) -> dict
             opts["disable_server_verification"] = True
         mark("connect: FlightClient")
         client = flight.FlightClient(cfg.uri, **opts)
+        row["phase"] = "created"
 
         mark("auth: authenticate_basic_token")
         bearer = client.authenticate_basic_token(cfg.user, cfg.password)
         call_opts = flight.FlightCallOptions(headers=[bearer])
+        row["phase"] = "authed"
 
-        # Dremio's Flight endpoint accepts the raw SQL string as the command.
-        mark("get_flight_info")
+        # get_flight_info submits the SQL to Dremio: it plans and starts executing the
+        # query before returning the FlightInfo. A successful return therefore means the
+        # query WAS launched on Dremio and is running server-side.
+        mark("get_flight_info (submitting query to Dremio)")
         descriptor = flight.FlightDescriptor.for_command(sql)
         info = client.get_flight_info(descriptor, call_opts)
+        row["phase"] = "submitted"
+        row["query_launched"] = True
+        log.info("  QUERY LAUNCHED ON DREMIO: yes (Dremio accepted and is executing it)")
 
         mark("do_get (stream open; server now computing)")
         marks_do_get = marks.get("do_get (stream open; server now computing)")
         reader = client.do_get(info.endpoints[0].ticket, call_opts)
+        row["phase"] = "streaming"
 
         total_rows = 0
         batches = 0
@@ -110,10 +122,12 @@ def one_query(cfg: Config, sql: str, keepalive: bool, dest_ip: str, log) -> dict
             if batches == 0:
                 mark("first batch arrived")
                 row["first_batch_s"] = marks["first batch arrived"]
+                row["phase"] = "receiving"
             batches += 1
             if chunk.data is not None:
                 total_rows += chunk.data.num_rows
         mark("stream drained")
+        row["phase"] = "complete"
 
         row.update(outcome="ok", duration_s=round(time.monotonic() - t0, 3),
                    rows=total_rows, batches=batches, do_get_s=marks_do_get)
@@ -127,8 +141,17 @@ def one_query(cfg: Config, sql: str, keepalive: bool, dest_ip: str, log) -> dict
             detail=str(exc).replace("\n", " ")[:500],
             do_get_s=marks.get("do_get (stream open; server now computing)"),
         )
-        log.error("FAIL after %.3fs: %s: %s",
-                  row["duration_s"], row["failure_mode"], row["detail"])
+        launched = "yes" if row["query_launched"] else "no"
+        log.error("FAIL after %.3fs during phase '%s' (query launched on Dremio: %s): %s: %s",
+                  row["duration_s"], row["phase"], launched,
+                  row["failure_mode"], row["detail"])
+        if row["query_launched"]:
+            log.error("  -> the close happened WHILE the query was executing on Dremio "
+                      "(matches the reported symptom: mid-query connection drop)")
+        else:
+            log.error("  -> failed BEFORE the query reached Dremio (phase '%s') — this "
+                      "attempt is a connect/auth problem, not the mid-query drop",
+                      row["phase"])
     finally:
         samples = mon.stop()
         # Correlate the socket's death with the query clock: offset of the last
@@ -160,22 +183,35 @@ def run(cfg: Config, keepalive: bool, log) -> dict:
         results.append(r)
 
     failures = [r for r in results if r["outcome"] == "fail"]
+    launched = [r for r in results if r["query_launched"]]
+    # Failures split by whether Dremio actually got the query:
+    fail_mid_query = [r for r in failures if r["query_launched"]]
+    fail_pre_submit = [r for r in failures if not r["query_launched"]]
     summary = {
         "iterations": cfg.iterations,
         "keepalive": keepalive,
         "failures": len(failures),
         "failure_rate": round(len(failures) / cfg.iterations, 3) if cfg.iterations else None,
         "failure_modes": sorted({r["failure_mode"] for r in failures if r["failure_mode"]}),
+        "query_launched_count": len(launched),
+        "fail_mid_query": len(fail_mid_query),      # launched on Dremio, then dropped
+        "fail_pre_submit": len(fail_pre_submit),    # died at connect/auth, never reached Dremio
+        "fail_phases": sorted({r["phase"] for r in failures}),
         "results": results,
     }
     log.info("SUMMARY: %d/%d failed (%.0f%%), modes=%s", len(failures), cfg.iterations,
              100 * summary["failure_rate"], summary["failure_modes"])
+    log.info("  query launched on Dremio in %d/%d attempts; of the %d failures: "
+             "%d were MID-QUERY (launched then dropped), %d failed before submission "
+             "(phases=%s)", len(launched), cfg.iterations, len(failures),
+             len(fail_mid_query), len(fail_pre_submit), summary["fail_phases"])
     return summary
 
 
 def _write_csv(path: Path, summary: dict) -> None:
-    cols = ["iteration", "keepalive", "outcome", "duration_s", "do_get_s",
-            "first_batch_s", "rows", "batches", "failure_mode", "detail"]
+    cols = ["iteration", "keepalive", "outcome", "phase", "query_launched",
+            "duration_s", "do_get_s", "first_batch_s", "rows", "batches",
+            "failure_mode", "detail"]
     write_header = not path.exists()
     with path.open("a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")

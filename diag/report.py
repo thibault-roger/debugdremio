@@ -87,6 +87,17 @@ def _section_flight(run: Path) -> list[str]:
         out.append(f"- **{label}**: {d.get('failures')}/{d.get('iterations')} failed "
                    f"({100 * (d.get('failure_rate') or 0):.0f}%), "
                    f"modes={d.get('failure_modes') or 'none'}")
+        out.append(f"  - query launched on Dremio in {d.get('query_launched_count')}/"
+                   f"{d.get('iterations')} attempts; failures were "
+                   f"**{d.get('fail_mid_query')} mid-query** (launched then dropped) and "
+                   f"{d.get('fail_pre_submit')} before submission "
+                   f"(fail phases: {d.get('fail_phases') or 'none'})")
+        if d.get("fail_mid_query"):
+            out.append("  - ✅ mid-query drops reproduce the reported symptom (close while "
+                       "Dremio is executing the query)")
+        elif d.get("fail_pre_submit"):
+            out.append("  - ⚠️ failures occurred before the query reached Dremio — these are "
+                       "connect/auth issues, not the mid-query drop")
     if not any_found:
         out.append("_No flight probe output found._")
     else:
