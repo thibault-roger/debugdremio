@@ -175,32 +175,63 @@ def _unreachable(sweep_result: dict) -> bool:
     return bool(steps) and all(s["outcome"] == "CONNECT_FAILED" for s in steps)
 
 
+def _death_outcome(sweep_result: dict) -> str | None:
+    """The outcome label (RST/FIN/SILENT_DROP) of the first step that died."""
+    for s in sweep_result.get("steps", []):
+        if s["outcome"] in (RST, FIN, SILENT_DROP):
+            return s["outcome"]
+    return None
+
+
 def run(cfg: Config, log) -> dict:
     off = sweep(cfg, keepalive=False, log=log, stop_at_death=True)
     on = sweep(cfg, keepalive=True, log=log, stop_at_death=False)
 
+    off_death, on_death = off["death_at_s"], on["death_at_s"]
+    how = _death_outcome(off)
+
+    # Caveat the probe is honest about: it uses a BARE TCP socket (plus TLS if
+    # configured) and never completes the HTTP/2 handshake, so a graceful FIN may be
+    # the server/proxy closing an un-negotiated connection rather than the drop that
+    # hits an established, mid-compute Flight stream. And this sweep toggles *TCP*
+    # keepalives, which do NOT reset an L7 proxy's idle timer — only the gRPC/HTTP2
+    # keepalives in flight_probe do. So interpret accordingly.
     verdict = "inconclusive"
     if _unreachable(off):
         verdict = (f"Could not establish any TCP connection to {cfg.host}:{cfg.port} "
-                   f"(connection refused/unreachable) — fix basic reachability first; the "
-                   f"idle test needs a working connection to measure.")
-    elif off["death_at_s"] is not None and on["death_at_s"] is None:
-        verdict = (f"Connection dies after ~{off['death_at_s']}s idle without keepalives "
-                   f"but SURVIVES with keepalives -> an idle-timeout middlebox is the "
-                   f"cause; enabling TCP/gRPC keepalives is the fix.")
-    elif off["death_at_s"] is not None and on["death_at_s"] is not None:
-        verdict = (f"Connection dies after ~{off['death_at_s']}s idle even WITH keepalives "
-                   f"(died at {on['death_at_s']}s) -> the device ignores keepalives or caps "
-                   f"absolute connection age; raise the device timeout / add server-side "
-                   f"keepalive, or chunk the query.")
-    elif off["death_at_s"] is None:
-        verdict = (f"No idle death observed up to {max(cfg.idle_steps)}s without keepalives "
-                   f"-> either the window was too short to trigger it, or the drop is not a "
-                   f"simple idle timeout (run with larger IDLE_STEPS, or rely on flight_probe).")
+                   f"(connection refused/unreachable) — fix basic reachability first.")
+    elif off_death is not None and how == FIN:
+        verdict = (
+            f"The PEER gracefully closed (FIN) the idle connection after ~{off_death}s "
+            f"— this is an APPLICATION/L7 idle timeout (Dremio serving front-end or a "
+            f"proxy such as envoy), not a network firewall/conntrack drop. "
+            + ("It still closed WITH TCP keepalives on, which is expected: TCP "
+               "keepalives are invisible to an L7 idle timer. "
+               if on_death is not None else
+               "With TCP keepalives it survived, but that is weak evidence here. ")
+            + "CONFIRM with flight_probe on a long query (>60s): gRPC/HTTP2 keepalives "
+              "there CAN reset an L7 timer. If the real stream also dies ~"
+              f"{off_death}s, the fix is server/proxy-side (raise stream idle timeout / "
+              "Dremio Flight server keepalive), not client TCP keepalives. "
+              "Also note a bare-socket probe can be closed just for not completing the "
+              "HTTP/2 handshake, so treat the exact threshold as a hint.")
+    elif off_death is not None and on_death is None:
+        verdict = (f"Connection dies ({how}) after ~{off_death}s idle without keepalives "
+                   f"but SURVIVES with TCP keepalives -> a network idle-timeout middlebox "
+                   f"(firewall/NAT/LB) is the cause; enabling keepalives is the fix.")
+    elif off_death is not None and on_death is not None:
+        verdict = (f"Connection dies ({how}) after ~{off_death}s idle even WITH keepalives "
+                   f"(died at {on_death}s) -> the device ignores TCP keepalives or caps "
+                   f"absolute connection age; test gRPC keepalives via flight_probe, raise "
+                   f"the device/proxy timeout, or chunk the query.")
+    else:  # off_death is None
+        verdict = (f"No idle death up to {max(cfg.idle_steps)}s without keepalives -> the "
+                   f"window may be too short, or the drop only hits an active Flight stream; "
+                   f"rely on flight_probe with a long query.")
     log.info("VERDICT: %s", verdict)
 
     return {"keepalive_off": off, "keepalive_on": on, "verdict": verdict,
-            "max_idle_tested_s": max(cfg.idle_steps)}
+            "death_outcome": how, "max_idle_tested_s": max(cfg.idle_steps)}
 
 
 def main() -> None:

@@ -147,6 +147,14 @@ def run(cfg: Config, log) -> dict:
              cfg.host, cfg.port, cfg.tls)
     report: dict = {"host": cfg.host, "port": cfg.port, "tls": cfg.tls}
 
+    if cfg.port in (443, 8443) and not cfg.tls:
+        log.warning("port %d usually means TLS but DREMIO_TLS=false — the probes are "
+                    "running PLAINTEXT against a likely-TLS endpoint. If the real client "
+                    "uses TLS, set DREMIO_TLS=true so results are representative (a "
+                    "plaintext client to a TLS port can itself trigger odd closes).",
+                    cfg.port)
+        report["tls_port_mismatch"] = True
+
     ips = resolve(cfg.host, cfg.port, log)
     report["resolved_ips"] = ips
 

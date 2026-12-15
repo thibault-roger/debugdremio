@@ -51,15 +51,26 @@ def _section_idle(d: dict) -> list[str]:
     out = ["## Idle-timeout bisection (the decisive test)", ""]
     off = d.get("keepalive_off", {})
     on = d.get("keepalive_on", {})
-    out.append(f"- Keepalive OFF: connection died after **{off.get('death_at_s')}s** idle")
+    how = d.get("death_outcome")
+    out.append(f"- Keepalive OFF: connection died after **{off.get('death_at_s')}s** idle"
+               + (f" via **{how}**" if how else ""))
     out.append(f"- Keepalive ON:  connection died after **{on.get('death_at_s')}s** idle "
                f"(None = survived to {d.get('max_idle_tested_s')}s)")
     out.append("")
+    if how == "FIN":
+        out.append("> Note: a **FIN** is a *graceful* close by the peer → an application/L7 "
+                   "idle timeout (Dremio front-end or proxy), **not** a firewall/conntrack "
+                   "drop. This sweep toggles **TCP** keepalives, which don't affect an L7 "
+                   "timer — the real test of a fix is `flight_probe` with gRPC keepalives. "
+                   "Also, the bare-socket probe can be closed just for not completing the "
+                   "HTTP/2 handshake, so treat the exact threshold as a hint.")
+        out.append("")
     out.append(f"**Verdict:** {d.get('verdict')}")
     out.append("")
-    # Map the threshold to well-known device defaults.
+    # Map the threshold to well-known device defaults (only meaningful for RST/silent
+    # drops — a quick FIN is an app/proxy close, handled by the note above).
     death = off.get("death_at_s")
-    if death:
+    if death and how != "FIN":
         hints = []
         if 330 <= death <= 360:
             hints.append("~350s matches AWS NLB / NAT Gateway idle timeout")
